@@ -1,113 +1,140 @@
-# Invoice Generator API
+# AI Invoice API
 
-A production-grade invoice management REST API built with FastAPI, SQLite, and ReportLab.
+![tests](https://github.com/vrushali-pixel/fastapi-invoice-generator/actions/workflows/tests.yml/badge.svg)
 
-## What this project demonstrates
+A production-style invoice backend with an **LLM-powered "text to invoice" feature**:
+type `"Rahul ko 2 laptop aur ek mouse chahiye"` and get a validated, stock-checked invoice.
 
-- Layered architecture: routes → service → repository (separation of concerns)
-- Atomic transactions: invoice creation rolls back fully if any item fails
-- Custom domain exceptions: `ProductNotFoundError`, `InsufficientStockError`
-- API key authentication via FastAPI dependency injection
-- Multi-template PDF generation (standard / minimal / detailed)
-- Aggregate stats endpoint with database-level computation
-- Health check endpoint for deployment platforms
+Built with FastAPI, PostgreSQL, Celery + Redis, Groq (Llama 3.3 70B), Docker.
 
-## Tech stack
+## Highlights
 
-| Layer | Technology |
+- **Text → invoice with an LLM**, grounded in the real product catalog. The model can never create an invoice for a product that doesn't exist.
+- **Evaluation suite** of 25 labelled cases (synonyms, typos, Hinglish, out-of-catalog items, prompt-injection attempts) with accuracy and latency reporting. See [Evaluation](#evaluation).
+- **Atomic transactions**: invoice header, line items and stock deduction commit together or not at all.
+- **Async PDF generation** with Celery + Redis, with retries and task status polling.
+- **Auth**: API keys plus JWT login with refresh tokens. Rate limiting with slowapi.
+- **36 automated tests** (service layer, AI parser, API endpoints) running on GitHub Actions. No database or API key needed.
+
+## How the AI feature works
+
+```
+POST /invoices/from-text   {"text": "2 laptops and a mouse for Rahul"}
+        │
+        ▼
+ Load catalog from PostgreSQL
+        │
+        ▼
+ LLM (Groq, JSON mode, temperature 0)
+   • user text fenced in <invoice_text> tags, treated as data not instructions
+        │
+        ▼
+ Pydantic schema validation ── invalid ──► 422
+        │
+        ▼
+ Grounding checks
+   • unknown product IDs dropped and reported
+   • duplicate lines merged
+   • stock checked per item
+        │
+        ├── unmatched or out-of-stock items ──► 422 with parsed preview (needs review)
+        ▼
+ create_invoice_service()  (same atomic path as manual invoices)
+        │
+        ▼
+ 201 invoice + parsed data
+```
+
+Design choices:
+
+- **Never trust the model's output.** Every product ID is checked against the database before use. Hallucinated IDs are dropped and reported as warnings.
+- **Refuse rather than guess.** If anything in the text didn't match the catalog, or stock is short, nothing is written. The caller gets a preview to confirm instead.
+- **Prompt-injection guard.** User text is fenced and the system prompt marks it as data. Grounding is the second line of defence: even a successful injection can only pick real products at real prices.
+- **Provider failures are separate from bad input.** LLM outages return 503; unparseable text returns 422.
+- **Observable.** Each parse reports latency and token usage.
+
+## Evaluation
+
+```bash
+export GROQ_API_KEY=...        # free at console.groq.com
+python -m evals.run_eval
+```
+
+The script runs every case in `evals/dataset.json` and writes `evals/results.md`:
+
+| Metric | Result |
 |---|---|
-| Framework | FastAPI |
-| Database | SQLite (PostgreSQL in v2) |
-| PDF generation | ReportLab |
-| Auth | API key via request header |
-| Runtime | Python 3.10+ |
+| Exact match (whole invoice correct) | _run the eval_ |
+| Item precision / recall | _run the eval_ |
+| Out-of-catalog items flagged | _run the eval_ |
+| Prompt-injection cases handled | _run the eval_ |
+| Latency p50 / p95 | _run the eval_ |
+
+Compare models with `--model llama-3.1-8b-instant`.
+
+## API
+
+All endpoints except `/` and `/health` need the header `X-Api-Key`.
+
+| Method | Endpoint | Description |
+|---|---|---|
+| GET | `/health` | Health check |
+| POST | `/auth/...` | Register, login, refresh (JWT) |
+| POST / GET | `/products` | Create / list products |
+| POST | `/invoices` | Create invoice (atomic) |
+| **POST** | **`/invoices/parse-text`** | **Preview: text → parsed items, nothing saved** |
+| **POST** | **`/invoices/from-text`** | **Text → invoice in one step** |
+| GET | `/invoices`, `/invoices/{id}` | List / get invoices |
+| GET | `/invoices/stats/summary` | Revenue and counts (SQL aggregation) |
+| POST | `/invoices/{id}/pdf` | Queue PDF generation (Celery) |
+| GET | `/tasks/{task_id}` | PDF task status |
+| GET | `/invoices/{id}/pdf/download` | Download PDF |
+
+Interactive docs: `http://localhost:8000/docs`
+
+### Example
+
+```bash
+curl -X POST http://localhost:8000/invoices/from-text \
+  -H "X-Api-Key: $API_KEY" -H "Content-Type: application/json" \
+  -d '{"text": "Rahul ko 2 laptop aur ek mouse chahiye"}'
+```
 
 ## Architecture
 
 ```
-main.py        ← API layer: routes, request/response, HTTP status codes
-service.py     ← Business logic: validation, calculations, orchestration
-repository.py  ← Database layer: all SQL queries live here
-schemas.py     ← Pydantic models: input validation and serialisation
-security.py    ← Auth: API key verification via FastAPI Depends()
-database.py    ← Connection factory
-init_db.py     ← Schema creation on startup
+main.py          API layer: routes, status codes
+service.py       Business logic: validation, totals, atomic invoice creation
+repository.py    SQL queries
+ai_parser.py     LLM parsing, schema validation, catalog grounding
+tasks.py         Celery tasks (PDF generation)
+auth_router.py   JWT auth routes
+evals/           Labelled dataset + evaluation script
 ```
 
-## Key design decisions
-
-**Atomic invoice creation** — the entire invoice (header + all items + stock deduction)
-is wrapped in a single transaction. If stock is insufficient for item 3 of 5,
-everything rolls back. The database never holds a partial invoice.
-
-**Custom exceptions over generic ones** — raising `InsufficientStockError` in the
-service layer and catching it in the route layer keeps business logic out of HTTP
-handling. The service doesn't know or care about HTTP status codes.
-
-**Database-level aggregation** — `/invoices/stats/summary` uses `COUNT()` and `SUM()`
-in SQL rather than fetching all rows and computing in Python. Correct at any scale.
-
-## Setup
+## Run locally
 
 ```bash
-git clone https://github.com/yourusername/invoice-generator-api
-cd invoice-generator-api
+cp .env.example .env          # add your GROQ_API_KEY
+docker-compose up --build     # API, worker, PostgreSQL, Redis
+```
 
-python -m venv venv
-venv\Scripts\activate        # Windows
-# source venv/bin/activate   # Mac/Linux
+Tests:
 
+```bash
 pip install -r requirements.txt
-
-copy .env.example .env       # Windows
-# cp .env.example .env       # Mac/Linux
-# Edit .env and set your API_KEY
-
-uvicorn main:app --reload
-```
-
-## API reference
-
-All endpoints (except `/` and `/health`) require the header:
-```
-X-Api-Key: your-secret-key-here
-```
-
-| Method | Endpoint | Description |
-|---|---|---|
-| GET | `/health` | Health check (public) |
-| POST | `/products` | Create a product |
-| GET | `/products` | List all products |
-| POST | `/invoices` | Create invoice (atomic) |
-| GET | `/invoices` | List all invoices |
-| GET | `/invoices/{id}` | Get invoice + items |
-| GET | `/invoices/stats/summary` | Revenue and count stats |
-| POST | `/invoices/{id}/pdf` | Generate PDF (`?template=standard\|minimal\|detailed`) |
-| GET | `/invoices/{id}/pdf/download` | Download generated PDF |
-
-Interactive docs: `http://localhost:8000/docs`
-
-## Example: create an invoice
-
-```bash
-curl -X POST http://localhost:8000/invoices \
-  -H "X-Api-Key: your-secret-key-here" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "customer_name": "Rahul Sharma",
-    "items": [
-      {"product_id": 1, "quantity": 2},
-      {"product_id": 3, "quantity": 1}
-    ]
-  }'
+python -m pytest -q
 ```
 
 ## Roadmap
 
-- [ ] PostgreSQL migration
-- [ ] JWT authentication (login / refresh tokens)
-- [ ] Async PDF generation via Celery + Redis
+- [x] PostgreSQL
+- [x] JWT authentication
+- [x] Async PDF generation via Celery + Redis
+- [x] Docker + docker-compose
+- [x] pytest suite + CI
+- [x] LLM text-to-invoice with evaluation
+- [ ] Parse invoice photos and PDFs (vision model)
+- [ ] Response caching for repeated parses
 - [ ] Email delivery of invoices
-- [ ] Docker + docker-compose
-- [ ] pytest test suite
-- [ ] AI-powered invoice parsing (LLM extracts line items from text)
+- [ ] Public demo deployment
